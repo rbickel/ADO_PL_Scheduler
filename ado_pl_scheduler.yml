@@ -1,0 +1,174 @@
+# Setup:
+# 1. Create a separate Azure Pipeline pointing to this file in an Azure Repos Git repo.
+# 2. Set targetPipelineId below to the existing build/test pipeline ID (definitionId
+#    in its URL). The target must use this same repository and project.
+# 3. Grant this scheduler's project Build Service identity Read on the repository,
+#    and View build pipeline + Queue builds on the target pipeline.
+# 4. Change main below to the branch hosting this scheduler. The target pipeline's
+#    YAML and templates must exist on each branch that will be queued.
+# 5. Set branchFilters to the branch-name patterns to include (any match).
+#    Matching is case-sensitive, without refs/heads/; a leading / is optional.
+#    Wildcard * also matches nested paths, e.g. /fix/* matches fix/team/123.
+# 6. Set lookbackMinutes to the desired lookback period (default: 24 hours).
+#    Scheduled runs use the default; manual runs can override it.
+#
+# System.AccessToken is passed to the CLI via AZURE_DEVOPS_EXT_PAT; no personal PAT.
+# Uses Azure CLI + azure-devops extension included on the Microsoft-hosted agent.
+# "Changed" means a branch ref was pushed within the lookback period, including
+# branch creation and force pushes, regardless of commit dates.
+# Each invocation queues a branch once; overlapping lookback windows can queue
+# duplicates. A lookback shorter than the schedule interval can miss pushes.
+# This avoids per-branch scheduled triggers, not ADO API/agent/concurrency limits.
+# Queued runs use each branch's current tip when the queue request is processed.
+
+trigger: none
+pr: none
+
+parameters:
+  - name: targetPipelineId
+    displayName: Existing target pipeline ID (not this scheduler)
+    type: number
+    default: 0 # Required: replace with your target pipeline ID.
+  - name: lookbackMinutes
+    displayName: Lookback period (minutes)
+    type: number
+    default: 1440
+  - name: branchFilters
+    displayName: Branches to include
+    type: object
+    default:
+      - '/branch/*'
+      - '/bugs/*'
+      - '/fix/*'
+
+schedules:
+  - cron: '0 1 * * *' # Daily 01:00 UTC = 02:00 CET; 03:00 CEST.
+    displayName: Daily 02:00 CET (01:00 UTC)
+    branches:
+      include:
+        - main
+    always: true
+
+pool:
+  vmImage: ubuntu-latest
+
+jobs:
+  - job: QueueChangedBranches
+    timeoutInMinutes: 60
+    steps:
+      # Explicitly authorize self when "Protect access to repositories" is enabled.
+      - checkout: self
+        fetchDepth: 1
+        persistCredentials: false
+      - pwsh: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          $targetPipelineId = [int]$env:TARGET_PIPELINE_ID
+          if ($targetPipelineId -le 0) {
+              throw 'Set targetPipelineId to a positive existing pipeline ID.'
+          }
+          if ($targetPipelineId -eq [int]$env:SCHEDULER_PIPELINE_ID) {
+              throw 'The target must not be this scheduler pipeline (would cause recursive fan-out).'
+          }
+          $lookbackMinutes = 0.0
+          if (
+              -not [double]::TryParse(
+                  $env:LOOKBACK_MINUTES,
+                  [Globalization.NumberStyles]::Float,
+                  [Globalization.CultureInfo]::InvariantCulture,
+                  [ref]$lookbackMinutes
+              ) -or -not [double]::IsFinite($lookbackMinutes) -or $lookbackMinutes -le 0
+          ) {
+              throw 'Set lookbackMinutes to a positive number of minutes.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:AZURE_DEVOPS_EXT_PAT)) {
+              throw 'System.AccessToken is unavailable. Check the task environment mapping.'
+          }
+          $branchFilters = @($env:BRANCH_FILTERS | ConvertFrom-Json | ForEach-Object { $_.TrimStart('/') })
+
+          $headers = @{ Authorization = "Bearer $env:AZURE_DEVOPS_EXT_PAT" }
+          $cliScope = @('--organization', $env:SYSTEM_COLLECTIONURI, '--project', $env:SYSTEM_TEAMPROJECTID, '--detect', 'false', '--only-show-errors')
+          $projectUrl = "$($env:SYSTEM_COLLECTIONURI.TrimEnd('/'))/$env:SYSTEM_TEAMPROJECTID"
+          $repositoryUrl = "$projectUrl/_apis/git/repositories/$env:BUILD_REPOSITORY_ID"
+          $windowEnd = [DateTimeOffset]::UtcNow
+          $fromDate = [Uri]::EscapeDataString($windowEnd.AddMinutes(-$lookbackMinutes).ToString('o'))
+          $toDate = [Uri]::EscapeDataString($windowEnd.ToString('o'))
+          $changedBranches = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+
+          # Keep the lookback window fixed while paging.
+          $skip = 0
+          do {
+              $uri = "$repositoryUrl/pushes?api-version=7.1&searchCriteria.fromDate=$fromDate&searchCriteria.toDate=$toDate&searchCriteria.includeRefUpdates=true&`$top=100&`$skip=$skip"
+              $page = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get -TimeoutSec 120
+              $pushes = @($page.value)
+              foreach ($push in $pushes) {
+                  foreach ($update in $push.refUpdates) {
+                      if ($update.name.StartsWith('refs/heads/', [StringComparison]::Ordinal)) {
+                          foreach ($filter in $branchFilters) {
+                              if ($update.name.Substring(11) -clike $filter) {
+                                  [void]$changedBranches.Add($update.name)
+                                  break
+                              }
+                          }
+                      }
+                  }
+              }
+              $skip += $pushes.Count
+          } while ($pushes.Count -gt 0)
+
+          Write-Host "Found $($changedBranches.Count) matching branch refs pushed in the last $lookbackMinutes minutes."
+          if ($changedBranches.Count -eq 0) {
+              return
+          }
+
+          # Check current refs, rather than assuming a branch still exists after a push.
+          $existingBranches = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          $continuationToken = ''
+          do {
+              $uri = "$repositoryUrl/refs?api-version=7.1&filter=heads/&`$top=1000"
+              if ($continuationToken) {
+                  $uri += "&continuationToken=$([Uri]::EscapeDataString($continuationToken))"
+              }
+              $responseHeaders = $null
+              $page = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get -TimeoutSec 120 -ResponseHeadersVariable responseHeaders
+              foreach ($branch in $page.value) {
+                  [void]$existingBranches.Add($branch.name)
+              }
+              $continuationToken = ''
+              if ($responseHeaders.ContainsKey('x-ms-continuationtoken')) {
+                  $continuationToken = [string](@($responseHeaders['x-ms-continuationtoken'])[0])
+              }
+          } while ($continuationToken)
+
+          $failed = 0
+          foreach ($branch in ($changedBranches | Sort-Object -CaseSensitive)) {
+              if (-not $existingBranches.Contains($branch)) {
+                  Write-Host "Skipping deleted branch: $branch"
+                  continue
+              }
+              $runId = az pipelines run --id $targetPipelineId --branch $branch @cliScope --query id --output tsv
+              if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($runId)) {
+                  $failed++
+                  Write-Host "##vso[task.logissue type=error]Failed to queue $branch (see CLI error above)."
+              }
+              else {
+                  Write-Host "Queued run $runId for $branch"
+              }
+          }
+
+          if ($failed -gt 0) {
+              throw "$failed branch runs could not be queued. See the errors above; successful requests are not rolled back."
+          }
+        displayName: Discover changed branches and queue target pipeline
+        env:
+          AZURE_DEVOPS_EXT_PAT: $(System.AccessToken)
+          SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+          SYSTEM_TEAMPROJECTID: $(System.TeamProjectId)
+          BUILD_REPOSITORY_ID: $(Build.Repository.ID)
+          SCHEDULER_PIPELINE_ID: $(System.DefinitionId)
+          TARGET_PIPELINE_ID: ${{ parameters.targetPipelineId }}
+          LOOKBACK_MINUTES: ${{ parameters.lookbackMinutes }}
+          BRANCH_FILTERS: ${{ convertToJson(parameters.branchFilters) }}
+
